@@ -1,0 +1,7 @@
+int  main() {
+    int a = 10;
+    int b = 30;
+    int c = 40;
+    printf("Value of c is %d " , c );
+    return 0;
+}
