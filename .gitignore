@@ -1,0 +1,4 @@
+*.o
+lc
+out
+out.s
