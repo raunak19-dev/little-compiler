@@ -12,5 +12,5 @@ A lightweight, end-to-end compiler written from scratch in C (C99) that compiles
 make
 ./lc examples/text.lc
 gcc out.s -o out
-./out; echo \$?
+./out; echo $?
 ```
