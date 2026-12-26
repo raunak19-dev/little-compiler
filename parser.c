@@ -28,7 +28,7 @@ static int is_int_type(token_t *tok) {
 
 static ast_node_t *parse_expr(token_t **curr);
 
-// factor := INTEGER | IDENTIFIER | '-' factor | '(' expr ')'
+// factor := INTEGER | STRING | IDENTIFIER | '-' factor | '(' expr ')'
 static ast_node_t *parse_factor(token_t **curr) {
     if (!curr || !*curr) {
         fprintf(stderr, "Syntax Error: Unexpected end of input in expression\n");
@@ -39,6 +39,12 @@ static ast_node_t *parse_factor(token_t **curr) {
         token_t *num_tok = *curr;
         *curr = (*curr)->next;
         return node_create(NODE_INT, num_tok);
+    }
+
+    if ((*curr)->type == TOKEN_STRING) {
+        token_t *str_tok = *curr;
+        *curr = (*curr)->next;
+        return node_create(NODE_STRING, str_tok);
     }
 
     if ((*curr)->type == TOKEN_IDENTIFIER) {
@@ -68,7 +74,7 @@ static ast_node_t *parse_factor(token_t **curr) {
         return inner;
     }
 
-    fprintf(stderr, "Syntax Error: Expected integer, variable, '-', or '('\n");
+    fprintf(stderr, "Syntax Error: Expected integer, string, variable, '-', or '('\n");
     return NULL;
 }
 
@@ -156,6 +162,52 @@ static ast_node_t *parse_var_decl(token_t **curr) {
     return decl;
 }
 
+// Parse: <ident> '(' (expr (',' expr)*)? ')' ';'
+static ast_node_t *parse_call(token_t **curr) {
+    token_t *name_tok = expect(curr, TOKEN_IDENTIFIER, "Expected function name");
+    if (!name_tok) return NULL;
+
+    if (!expect(curr, TOKEN_LPAREN, "Expected '(' after function name")) return NULL;
+
+    ast_node_t *args_head = NULL;
+    ast_node_t *args_tail = NULL;
+
+    if (*curr && (*curr)->type != TOKEN_RPAREN) {
+        while (1) {
+            ast_node_t *arg = parse_expr(curr);
+            if (!arg) {
+                ast_free(args_head);
+                return NULL;
+            }
+            if (!args_head) {
+                args_head = arg;
+                args_tail = arg;
+            } else {
+                args_tail->next = arg;
+                args_tail = arg;
+            }
+            if (*curr && (*curr)->type == TOKEN_COMMA) {
+                *curr = (*curr)->next;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (!expect(curr, TOKEN_RPAREN, "Expected ')' after function arguments")) {
+        ast_free(args_head);
+        return NULL;
+    }
+    if (!expect(curr, TOKEN_SEMICOLON, "Expected ';' after function call")) {
+        ast_free(args_head);
+        return NULL;
+    }
+
+    ast_node_t *call = node_create(NODE_CALL, name_tok);
+    call->args = args_head;
+    return call;
+}
+
 // Parse: <ident> = <expr>;
 static ast_node_t *parse_assign(token_t **curr) {
     token_t *name_tok = expect(curr, TOKEN_IDENTIFIER, "Expected variable name");
@@ -176,7 +228,7 @@ static ast_node_t *parse_assign(token_t **curr) {
     return assign;
 }
 
-// stmt := return_stmt | var_decl | assign_stmt
+// stmt := return_stmt | var_decl | call_stmt | assign_stmt
 static ast_node_t *parse_stmt(token_t **curr) {
     if (!curr || !*curr) return NULL;
 
@@ -187,6 +239,9 @@ static ast_node_t *parse_stmt(token_t **curr) {
         return parse_var_decl(curr);
     }
     if ((*curr)->type == TOKEN_IDENTIFIER) {
+        if ((*curr)->next && (*curr)->next->type == TOKEN_LPAREN) {
+            return parse_call(curr);
+        }
         return parse_assign(curr);
     }
 
@@ -250,6 +305,9 @@ static void ast_print_indent(ast_node_t *node, int depth) {
         } else if (node->type == NODE_ASSIGN) {
             printf("Assign: %.*s\n", (int)node->token->length, node->token->lexeme);
             ast_print_indent(node->expr, depth + 1);
+        } else if (node->type == NODE_CALL) {
+            printf("Call: %.*s()\n", (int)node->token->length, node->token->lexeme);
+            if (node->args) ast_print_indent(node->args, depth + 1);
         } else if (node->type == NODE_RETURN) {
             printf("Return:\n");
             ast_print_indent(node->expr, depth + 1);
@@ -262,6 +320,8 @@ static void ast_print_indent(ast_node_t *node, int depth) {
             ast_print_indent(node->expr, depth + 1);
         } else if (node->type == NODE_VAR) {
             printf("Var: %.*s\n", (int)node->token->length, node->token->lexeme);
+        } else if (node->type == NODE_STRING) {
+            printf("String: \"%.*s\"\n", (int)node->token->length, node->token->lexeme);
         } else if (node->type == NODE_INT) {
             printf("Int: %.*s\n", (int)node->token->length, node->token->lexeme);
         }
@@ -281,6 +341,7 @@ void ast_free(ast_node_t *node) {
         ast_free(node->right);
         ast_free(node->body);
         ast_free(node->expr);
+        ast_free(node->args);
         free(node);
         node = next;
     }

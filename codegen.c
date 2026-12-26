@@ -10,14 +10,24 @@ typedef struct symbol {
     struct symbol *next;
 } symbol_t;
 
+typedef struct str_lit {
+    int id;
+    const char *data;
+    size_t length;
+    struct str_lit *next;
+} str_lit_t;
+
 typedef struct {
-    symbol_t *head;
-    int next_offset;      // Next free stack offset in bytes
-    int has_returned;     // Tracks if last statement already emitted epilogue
+    symbol_t *sym_head;
+    str_lit_t *str_head;
+    str_lit_t *str_tail;
+    int next_offset;
+    int next_str_id;
+    int has_returned;
 } codegen_ctx_t;
 
 static symbol_t *sym_find(codegen_ctx_t *ctx, token_t *tok) {
-    for (symbol_t *s = ctx->head; s != NULL; s = s->next) {
+    for (symbol_t *s = ctx->sym_head; s != NULL; s = s->next) {
         if (s->length == tok->length && strncmp(s->name, tok->lexeme, s->length) == 0) {
             return s;
         }
@@ -38,19 +48,44 @@ static symbol_t *sym_add(codegen_ctx_t *ctx, token_t *tok) {
     s->name = tok->lexeme;
     s->length = tok->length;
     s->offset = ctx->next_offset;
-    s->next = ctx->head;
-    ctx->head = s;
+    s->next = ctx->sym_head;
+    ctx->sym_head = s;
     return s;
 }
 
-static void sym_free(codegen_ctx_t *ctx) {
-    symbol_t *s = ctx->head;
+static int str_add(codegen_ctx_t *ctx, token_t *tok) {
+    str_lit_t *lit = calloc(1, sizeof(str_lit_t));
+    if (!lit) return -1;
+    lit->id = ctx->next_str_id++;
+    lit->data = tok->lexeme;
+    lit->length = tok->length;
+
+    if (!ctx->str_head) {
+        ctx->str_head = lit;
+        ctx->str_tail = lit;
+    } else {
+        ctx->str_tail->next = lit;
+        ctx->str_tail = lit;
+    }
+    return lit->id;
+}
+
+static void ctx_free(codegen_ctx_t *ctx) {
+    symbol_t *s = ctx->sym_head;
     while (s) {
         symbol_t *next = s->next;
         free(s);
         s = next;
     }
-    ctx->head = NULL;
+    str_lit_t *lit = ctx->str_head;
+    while (lit) {
+        str_lit_t *next = lit->next;
+        free(lit);
+        lit = next;
+    }
+    ctx->sym_head = NULL;
+    ctx->str_head = NULL;
+    ctx->str_tail = NULL;
 }
 
 static int count_locals(ast_node_t *stmt) {
@@ -70,11 +105,27 @@ static void emit_epilogue(FILE *out) {
     fprintf(out, "    ret\n");
 }
 
+static void emit_rodata(FILE *out, codegen_ctx_t *ctx) {
+    if (!ctx->str_head) return;
+    fprintf(out, ".section .rodata\n");
+    for (str_lit_t *lit = ctx->str_head; lit != NULL; lit = lit->next) {
+        fprintf(out, ".LC%d:\n", lit->id);
+        fprintf(out, "    .string \"%.*s\"\n", (int)lit->length, lit->data);
+    }
+}
+
 static int generate_expr(ast_node_t *node, FILE *out, codegen_ctx_t *ctx) {
     if (!node) return 0;
 
     if (node->type == NODE_INT) {
         fprintf(out, "    movl $%.*s, %%eax\n", (int)node->token->length, node->token->lexeme);
+        return 1;
+    }
+
+    if (node->type == NODE_STRING) {
+        int id = str_add(ctx, node->token);
+        if (id < 0) return 0;
+        fprintf(out, "    leaq .LC%d(%%rip), %%rax\n", id);
         return 1;
     }
 
@@ -128,6 +179,32 @@ static int generate_expr(ast_node_t *node, FILE *out, codegen_ctx_t *ctx) {
     return 0;
 }
 
+static int generate_call(ast_node_t *node, FILE *out, codegen_ctx_t *ctx) {
+    static const char *arg_regs[6] = { "%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9" };
+
+    int argc = 0;
+    for (ast_node_t *arg = node->args; arg != NULL; arg = arg->next) {
+        if (argc >= 6) {
+            fprintf(stderr, "Codegen Error: Too many arguments to '%.*s' (max 6)\n",
+                    (int)node->token->length, node->token->lexeme);
+            return 0;
+        }
+        if (!generate_expr(arg, out, ctx)) return 0;
+        fprintf(out, "    pushq %%rax\n");
+        argc++;
+    }
+
+    // Pop arguments in reverse order into System V x86-64 ABI registers
+    for (int i = argc - 1; i >= 0; i--) {
+        fprintf(out, "    popq %s\n", arg_regs[i]);
+    }
+
+    // Variadic functions like printf expect %al = number of XMM vector args (0 for int/string)
+    fprintf(out, "    movl $0, %%eax\n");
+    fprintf(out, "    call %.*s@PLT\n", (int)node->token->length, node->token->lexeme);
+    return 1;
+}
+
 static int generate_stmt_list(ast_node_t *stmt, FILE *out, codegen_ctx_t *ctx) {
     while (stmt) {
         ctx->has_returned = 0;
@@ -151,6 +228,8 @@ static int generate_stmt_list(ast_node_t *stmt, FILE *out, codegen_ctx_t *ctx) {
             }
             if (!generate_expr(stmt->expr, out, ctx)) return 0;
             fprintf(out, "    movl %%eax, -%d(%%rbp)\n", s->offset);
+        } else if (stmt->type == NODE_CALL) {
+            if (!generate_call(stmt, out, ctx)) return 0;
         } else if (stmt->type == NODE_RETURN) {
             if (!generate_expr(stmt->expr, out, ctx)) return 0;
             emit_epilogue(out);
@@ -165,14 +244,13 @@ static int generate_stmt_list(ast_node_t *stmt, FILE *out, codegen_ctx_t *ctx) {
     return 1;
 }
 
-static int generate_func(ast_node_t *node, FILE *out) {
-    codegen_ctx_t ctx = {0};
-
+static int generate_func(ast_node_t *node, FILE *out, codegen_ctx_t *ctx) {
     int local_count = count_locals(node->body);
     int raw_bytes = local_count * 4;
     // Align stack frame to 16 bytes (required by System V x86-64 ABI for calls like printf)
     int stack_size = ((raw_bytes + 15) / 16) * 16;
 
+    fprintf(out, ".text\n");
     fprintf(out, ".globl %.*s\n", (int)node->token->length, node->token->lexeme);
     fprintf(out, "%.*s:\n", (int)node->token->length, node->token->lexeme);
 
@@ -183,14 +261,13 @@ static int generate_func(ast_node_t *node, FILE *out) {
         fprintf(out, "    subq $%d, %%rsp\n", stack_size);
     }
 
-    int ok = generate_stmt_list(node->body, out, &ctx);
+    int ok = generate_stmt_list(node->body, out, ctx);
 
-    if (ok && !ctx.has_returned) {
+    if (ok && !ctx->has_returned) {
         fprintf(out, "    movl $0, %%eax\n");
         emit_epilogue(out);
     }
 
-    sym_free(&ctx);
     return ok;
 }
 
@@ -203,8 +280,14 @@ int codegen_generate(ast_node_t *ast, const char *output_path) {
         return 0;
     }
 
-    int ok = generate_func(ast, out);
-    fprintf(out, ".section .note.GNU-stack,\"\",@progbits\n");
+    codegen_ctx_t ctx = {0};
+    int ok = generate_func(ast, out, &ctx);
+    if (ok) {
+        emit_rodata(out, &ctx);
+        fprintf(out, ".section .note.GNU-stack,\"\",@progbits\n");
+    }
+
+    ctx_free(&ctx);
     fclose(out);
     return ok;
 }
