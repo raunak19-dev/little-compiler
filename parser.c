@@ -27,6 +27,7 @@ static int is_int_type(token_t *tok) {
 }
 
 static ast_node_t *parse_expr(token_t **curr);
+static ast_node_t *parse_stmt(token_t **curr);
 
 // factor := INTEGER | STRING | IDENTIFIER | '-' factor | '(' expr ')'
 static ast_node_t *parse_factor(token_t **curr) {
@@ -99,8 +100,8 @@ static ast_node_t *parse_term(token_t **curr) {
     return left;
 }
 
-// expr := term (('+' | '-') term)*
-static ast_node_t *parse_expr(token_t **curr) {
+// additive := term (('+' | '-') term)*
+static ast_node_t *parse_additive(token_t **curr) {
     ast_node_t *left = parse_term(curr);
     if (!left) return NULL;
 
@@ -118,6 +119,159 @@ static ast_node_t *parse_expr(token_t **curr) {
         left = bin;
     }
     return left;
+}
+
+// relational := additive (('<' | '<=' | '>' | '>=') additive)*
+static ast_node_t *parse_relational(token_t **curr) {
+    ast_node_t *left = parse_additive(curr);
+    if (!left) return NULL;
+
+    while (*curr && ((*curr)->type == TOKEN_LESS || (*curr)->type == TOKEN_LESS_EQ ||
+                     (*curr)->type == TOKEN_GREATER || (*curr)->type == TOKEN_GREATER_EQ)) {
+        token_t *op_tok = *curr;
+        *curr = (*curr)->next;
+        ast_node_t *right = parse_additive(curr);
+        if (!right) {
+            ast_free(left);
+            return NULL;
+        }
+        ast_node_t *bin = node_create(NODE_BINOP, op_tok);
+        bin->left = left;
+        bin->right = right;
+        left = bin;
+    }
+    return left;
+}
+
+// equality := relational (('==' | '!=') relational)*
+static ast_node_t *parse_equality(token_t **curr) {
+    ast_node_t *left = parse_relational(curr);
+    if (!left) return NULL;
+
+    while (*curr && ((*curr)->type == TOKEN_EQUAL || (*curr)->type == TOKEN_NOT_EQ)) {
+        token_t *op_tok = *curr;
+        *curr = (*curr)->next;
+        ast_node_t *right = parse_relational(curr);
+        if (!right) {
+            ast_free(left);
+            return NULL;
+        }
+        ast_node_t *bin = node_create(NODE_BINOP, op_tok);
+        bin->left = left;
+        bin->right = right;
+        left = bin;
+    }
+    return left;
+}
+
+static ast_node_t *parse_expr(token_t **curr) {
+    return parse_equality(curr);
+}
+
+// block := '{' stmt* '}'
+static ast_node_t *parse_block(token_t **curr, int *ok) {
+    *ok = 0;
+    if (!expect(curr, TOKEN_LCURLY, "Expected '{' to start block")) return NULL;
+
+    ast_node_t *head = NULL;
+    ast_node_t *tail = NULL;
+
+    while (*curr && (*curr)->type != TOKEN_RCURLY) {
+        ast_node_t *stmt = parse_stmt(curr);
+        if (!stmt) {
+            ast_free(head);
+            return NULL;
+        }
+        if (!head) {
+            head = stmt;
+            tail = stmt;
+        } else {
+            tail->next = stmt;
+            tail = stmt;
+        }
+    }
+
+    if (!expect(curr, TOKEN_RCURLY, "Expected '}' at end of block")) {
+        ast_free(head);
+        return NULL;
+    }
+
+    *ok = 1;
+    return head;
+}
+
+// Parse: if '(' expr ')' '{' stmt* '}' (else (if_stmt | '{' stmt* '}'))?
+static ast_node_t *parse_if(token_t **curr) {
+    token_t *if_tok = expect(curr, TOKEN_IF, "Expected 'if'");
+    if (!if_tok) return NULL;
+
+    if (!expect(curr, TOKEN_LPAREN, "Expected '(' after 'if'")) return NULL;
+    ast_node_t *cond = parse_expr(curr);
+    if (!cond) return NULL;
+    if (!expect(curr, TOKEN_RPAREN, "Expected ')' after if condition")) {
+        ast_free(cond);
+        return NULL;
+    }
+
+    int ok = 0;
+    ast_node_t *then_body = parse_block(curr, &ok);
+    if (!ok) {
+        ast_free(cond);
+        return NULL;
+    }
+
+    ast_node_t *else_body = NULL;
+    if (*curr && (*curr)->type == TOKEN_ELSE) {
+        *curr = (*curr)->next; // consume 'else'
+        if (*curr && (*curr)->type == TOKEN_IF) {
+            else_body = parse_if(curr);
+            if (!else_body) {
+                ast_free(cond);
+                ast_free(then_body);
+                return NULL;
+            }
+        } else {
+            int else_ok = 0;
+            else_body = parse_block(curr, &else_ok);
+            if (!else_ok) {
+                ast_free(cond);
+                ast_free(then_body);
+                return NULL;
+            }
+        }
+    }
+
+    ast_node_t *if_node = node_create(NODE_IF, if_tok);
+    if_node->expr = cond;
+    if_node->body = then_body;
+    if_node->else_body = else_body;
+    return if_node;
+}
+
+// Parse: while '(' expr ')' '{' stmt* '}'
+static ast_node_t *parse_while(token_t **curr) {
+    token_t *while_tok = expect(curr, TOKEN_WHILE, "Expected 'while'");
+    if (!while_tok) return NULL;
+
+    if (!expect(curr, TOKEN_LPAREN, "Expected '(' after 'while'")) return NULL;
+    ast_node_t *cond = parse_expr(curr);
+    if (!cond) return NULL;
+    if (!expect(curr, TOKEN_RPAREN, "Expected ')' after while condition")) {
+        ast_free(cond);
+        return NULL;
+    }
+
+    int ok = 0;
+    ast_node_t *body = parse_block(curr, &ok);
+    if (!ok) {
+        ast_free(cond);
+        return NULL;
+    }
+
+    ast_node_t *while_node = node_create(NODE_WHILE, while_tok);
+    while_node->expr = cond;
+    while_node->body = body;
+    return while_node;
 }
 
 // Parse: return <expr>;
@@ -228,12 +382,18 @@ static ast_node_t *parse_assign(token_t **curr) {
     return assign;
 }
 
-// stmt := return_stmt | var_decl | call_stmt | assign_stmt
+// stmt := return_stmt | if_stmt | while_stmt | var_decl | call_stmt | assign_stmt
 static ast_node_t *parse_stmt(token_t **curr) {
     if (!curr || !*curr) return NULL;
 
     if ((*curr)->type == TOKEN_RETURN) {
         return parse_return(curr);
+    }
+    if ((*curr)->type == TOKEN_IF) {
+        return parse_if(curr);
+    }
+    if ((*curr)->type == TOKEN_WHILE) {
+        return parse_while(curr);
     }
     if (is_int_type(*curr)) {
         return parse_var_decl(curr);
@@ -262,28 +422,10 @@ ast_node_t *parser_parse(token_t *tokens) {
 
     if (!expect(&curr, TOKEN_LPAREN, "Expected '(' after function name")) return NULL;
     if (!expect(&curr, TOKEN_RPAREN, "Expected ')'")) return NULL;
-    if (!expect(&curr, TOKEN_LCURLY, "Expected '{' to start function body")) return NULL;
 
-    ast_node_t *body_head = NULL;
-    ast_node_t *body_tail = NULL;
-
-    while (curr && curr->type != TOKEN_RCURLY) {
-        ast_node_t *stmt = parse_stmt(&curr);
-        if (!stmt) {
-            ast_free(body_head);
-            return NULL;
-        }
-        if (!body_head) {
-            body_head = stmt;
-            body_tail = stmt;
-        } else {
-            body_tail->next = stmt;
-            body_tail = stmt;
-        }
-    }
-
-    if (!expect(&curr, TOKEN_RCURLY, "Expected '}' at end of function")) {
-        ast_free(body_head);
+    int ok = 0;
+    ast_node_t *body_head = parse_block(&curr, &ok);
+    if (!ok) {
         return NULL;
     }
 
@@ -299,6 +441,27 @@ static void ast_print_indent(ast_node_t *node, int depth) {
         if (node->type == NODE_FUNC) {
             printf("Function: %.*s()\n", (int)node->token->length, node->token->lexeme);
             ast_print_indent(node->body, depth + 1);
+        } else if (node->type == NODE_IF) {
+            printf("If:\n");
+            for (int i = 0; i < depth + 1; i++) printf("  ");
+            printf("Cond:\n");
+            ast_print_indent(node->expr, depth + 2);
+            for (int i = 0; i < depth + 1; i++) printf("  ");
+            printf("Then:\n");
+            ast_print_indent(node->body, depth + 2);
+            if (node->else_body) {
+                for (int i = 0; i < depth + 1; i++) printf("  ");
+                printf("Else:\n");
+                ast_print_indent(node->else_body, depth + 2);
+            }
+        } else if (node->type == NODE_WHILE) {
+            printf("While:\n");
+            for (int i = 0; i < depth + 1; i++) printf("  ");
+            printf("Cond:\n");
+            ast_print_indent(node->expr, depth + 2);
+            for (int i = 0; i < depth + 1; i++) printf("  ");
+            printf("Body:\n");
+            ast_print_indent(node->body, depth + 2);
         } else if (node->type == NODE_VAR_DECL) {
             printf("VarDecl: %.*s\n", (int)node->token->length, node->token->lexeme);
             if (node->expr) ast_print_indent(node->expr, depth + 1);
@@ -340,6 +503,7 @@ void ast_free(ast_node_t *node) {
         ast_free(node->left);
         ast_free(node->right);
         ast_free(node->body);
+        ast_free(node->else_body);
         ast_free(node->expr);
         ast_free(node->args);
         free(node);

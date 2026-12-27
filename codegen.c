@@ -23,6 +23,7 @@ typedef struct {
     str_lit_t *str_tail;
     int next_offset;
     int next_str_id;
+    int next_label_id;
     int has_returned;
 } codegen_ctx_t;
 
@@ -93,6 +94,11 @@ static int count_locals(ast_node_t *stmt) {
     while (stmt) {
         if (stmt->type == NODE_VAR_DECL) {
             count++;
+        } else if (stmt->type == NODE_IF) {
+            count += count_locals(stmt->body);
+            count += count_locals(stmt->else_body);
+        } else if (stmt->type == NODE_WHILE) {
+            count += count_locals(stmt->body);
         }
         stmt = stmt->next;
     }
@@ -169,6 +175,36 @@ static int generate_expr(ast_node_t *node, FILE *out, codegen_ctx_t *ctx) {
                 fprintf(out, "    cltd\n");
                 fprintf(out, "    idivl %%ecx\n");
                 return 1;
+            case TOKEN_EQUAL:
+                fprintf(out, "    cmpl %%ecx, %%eax\n");
+                fprintf(out, "    sete %%al\n");
+                fprintf(out, "    movzbl %%al, %%eax\n");
+                return 1;
+            case TOKEN_NOT_EQ:
+                fprintf(out, "    cmpl %%ecx, %%eax\n");
+                fprintf(out, "    setne %%al\n");
+                fprintf(out, "    movzbl %%al, %%eax\n");
+                return 1;
+            case TOKEN_LESS:
+                fprintf(out, "    cmpl %%ecx, %%eax\n");
+                fprintf(out, "    setl %%al\n");
+                fprintf(out, "    movzbl %%al, %%eax\n");
+                return 1;
+            case TOKEN_LESS_EQ:
+                fprintf(out, "    cmpl %%ecx, %%eax\n");
+                fprintf(out, "    setle %%al\n");
+                fprintf(out, "    movzbl %%al, %%eax\n");
+                return 1;
+            case TOKEN_GREATER:
+                fprintf(out, "    cmpl %%ecx, %%eax\n");
+                fprintf(out, "    setg %%al\n");
+                fprintf(out, "    movzbl %%al, %%eax\n");
+                return 1;
+            case TOKEN_GREATER_EQ:
+                fprintf(out, "    cmpl %%ecx, %%eax\n");
+                fprintf(out, "    setge %%al\n");
+                fprintf(out, "    movzbl %%al, %%eax\n");
+                return 1;
             default:
                 fprintf(stderr, "Codegen Error: Unsupported binary operator\n");
                 return 0;
@@ -230,6 +266,34 @@ static int generate_stmt_list(ast_node_t *stmt, FILE *out, codegen_ctx_t *ctx) {
             fprintf(out, "    movl %%eax, -%d(%%rbp)\n", s->offset);
         } else if (stmt->type == NODE_CALL) {
             if (!generate_call(stmt, out, ctx)) return 0;
+        } else if (stmt->type == NODE_IF) {
+            int label_id = ctx->next_label_id++;
+            if (!generate_expr(stmt->expr, out, ctx)) return 0;
+            fprintf(out, "    cmpl $0, %%eax\n");
+
+            if (stmt->else_body) {
+                fprintf(out, "    je .L_else_%d\n", label_id);
+                if (!generate_stmt_list(stmt->body, out, ctx)) return 0;
+                fprintf(out, "    jmp .L_end_%d\n", label_id);
+                fprintf(out, ".L_else_%d:\n", label_id);
+                if (!generate_stmt_list(stmt->else_body, out, ctx)) return 0;
+                fprintf(out, ".L_end_%d:\n", label_id);
+            } else {
+                fprintf(out, "    je .L_end_%d\n", label_id);
+                if (!generate_stmt_list(stmt->body, out, ctx)) return 0;
+                fprintf(out, ".L_end_%d:\n", label_id);
+            }
+            ctx->has_returned = 0;
+        } else if (stmt->type == NODE_WHILE) {
+            int label_id = ctx->next_label_id++;
+            fprintf(out, ".L_start_%d:\n", label_id);
+            if (!generate_expr(stmt->expr, out, ctx)) return 0;
+            fprintf(out, "    cmpl $0, %%eax\n");
+            fprintf(out, "    je .L_end_%d\n", label_id);
+            if (!generate_stmt_list(stmt->body, out, ctx)) return 0;
+            fprintf(out, "    jmp .L_start_%d\n", label_id);
+            fprintf(out, ".L_end_%d:\n", label_id);
+            ctx->has_returned = 0;
         } else if (stmt->type == NODE_RETURN) {
             if (!generate_expr(stmt->expr, out, ctx)) return 0;
             emit_epilogue(out);

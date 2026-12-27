@@ -1,0 +1,32 @@
+int main() {
+    int n = 7;
+    int a = 0;
+    int b = 1;
+    int i = 0;
+
+    printf("Fibonacci: ");
+    while (i < n) {
+        printf("%d ", a);
+        int next = a + b;
+        a = b;
+        b = next;
+        i = i + 1;
+    }
+    printf("\n");
+
+    int fact = 1;
+    int k = 1;
+    while (k <= 5) {
+        fact = fact * k;
+        k = k + 1;
+    }
+    printf("Factorial(5) = %d\n", fact);
+
+    if (fact == 120) {
+        printf("Check: PASS\n");
+    } else {
+        printf("Check: FAIL\n");
+    }
+
+    return 0;
+}
