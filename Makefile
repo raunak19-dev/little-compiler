@@ -3,12 +3,18 @@ include config.mk
 SRC := lc.c lexer.c parser.c codegen.c
 OBJ := $(SRC:.c=.o)
 
-all: $(OBJ)
+.PHONY: all clean test
+
+all: lc
+
+lc: $(OBJ)
 	$(CC) $(OBJ) -o lc
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-.PHONY: clean
+test: lc
+	@./tests.sh
+
 clean:
-	@rm -rfv $(OBJ) lc
+	@rm -rfv $(OBJ) lc out out.s

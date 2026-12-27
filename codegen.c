@@ -353,5 +353,6 @@ int codegen_generate(ast_node_t *ast, const char *output_path) {
 
     ctx_free(&ctx);
     fclose(out);
+    if (!ok) remove(output_path);
     return ok;
 }
